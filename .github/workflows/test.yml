@@ -35,8 +35,54 @@ permissions:
   contents: read
 
 jobs:
+  # Keep branch-only CI; skip its costly test jobs only when the same head is
+  # already covered by the PR workflow. Missing data must never drop tests.
+  dedupe-topic-push:
+    name: Check whether the PR already runs these tests
+    if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name != 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+    steps:
+      - id: guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          pr_target=$(printf '%s\t%s' "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          run_target=$(printf '%s\t%s\t%s' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          if open_heads=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" \
+            --jq '.[] | [.head.repo.full_name, .head.sha] | @tsv'); then
+            if grep -Fqx -- "$pr_target" <<< "$open_heads"; then
+              for delay in 0 4 8; do
+                if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+                if ! runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs" \
+                  -f event=pull_request -f "head_sha=$GITHUB_SHA" -f per_page=30 \
+                  --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and (.conclusion == "success" or .conclusion == "failure"))) | [.head_repository.full_name, .head_branch, .head_sha] | @tsv'); then
+                  echo "::notice::PR workflow status unavailable; running the pushed commit normally."
+                  break
+                fi
+                if grep -Fqx -- "$run_target" <<< "$runs"; then
+                  skip=true
+                  echo "The pull request is testing this exact pushed commit."
+                  break
+                fi
+              done
+            fi
+          else
+            echo "::notice::Open PR lookup unavailable; running the pushed commit normally."
+          fi
+          printf 'skip=%s\n' "$skip" >> "$GITHUB_OUTPUT"
 
   windows-powershell:
+    needs: dedupe-topic-push
+    if: ${{ !cancelled() && (needs.dedupe-topic-push.result != 'success' || needs.dedupe-topic-push.outputs.skip != 'true') }}
     name: Windows PowerShell 5.1 / py${{ matrix.python }}
     runs-on: windows-latest
     strategy:
@@ -79,6 +125,8 @@ jobs:
         run: ./tests/run-all.ps1
 
   pwsh:
+    needs: dedupe-topic-push
+    if: ${{ !cancelled() && (needs.dedupe-topic-push.result != 'success' || needs.dedupe-topic-push.outputs.skip != 'true') }}
     name: PowerShell 7 / py${{ matrix.python }}
     runs-on: windows-latest
     strategy:
@@ -116,6 +164,8 @@ jobs:
         run: ./tests/run-all.ps1
 
   python-utf8-mode:
+    needs: dedupe-topic-push
+    if: ${{ !cancelled() && (needs.dedupe-topic-push.result != 'success' || needs.dedupe-topic-push.outputs.skip != 'true') }}
     # PEP 686 makes UTF-8 mode the default in Python 3.15: open() stops following
     # the ANSI code page. This repository's whole subject is "the default encoding
     # is not what you think", so the suite has to keep passing the day that
@@ -145,6 +195,8 @@ jobs:
         run: python -m unittest discover -s tests/integration -v
 
   docs:
+    needs: dedupe-topic-push
+    if: ${{ !cancelled() && (needs.dedupe-topic-push.result != 'success' || needs.dedupe-topic-push.outputs.skip != 'true') }}
     name: docs contract
     runs-on: ubuntu-latest
     steps:
